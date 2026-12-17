@@ -1,0 +1,189 @@
+# TEST ONLY: builds Harbor Lite from a Harbor branch (default Aziz-branch) with the slimmer
+# native core and uploads the installer as a run artifact. It publishes no release and signs
+# nothing, so installed copies never see it. Runs on pushes to this branch, or by hand.
+name: test-harbor-lite
+
+on:
+  push:
+    branches: [claude/project-thread-anjfbh]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Harbor branch or commit to build"
+        required: false
+        default: Aziz-branch
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-harbor-lite
+  cancel-in-progress: true
+
+env:
+  NODE_OPTIONS: --max-old-space-size=6144
+
+jobs:
+  build-windows:
+    name: Test-build Harbor Lite
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: src/pc-android
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: BoatHarbor/Harbor
+          ref: ${{ github.event.inputs.ref || 'Aziz-branch' }}
+          ssh-key: ${{ secrets.HARBOR_SOURCE_DEPLOY_KEY }}
+          path: src
+
+      - name: Read the version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          app_version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          echo "version=$app_version" >> "$GITHUB_OUTPUT"
+          echo "channel=beta" >> "$GITHUB_OUTPUT"
+          echo "HARBOR_CHANNEL=beta" >> "$GITHUB_ENV"
+          echo "HARBOR_RELEASES_REPO=$GITHUB_REPOSITORY" >> "$GITHUB_ENV"
+          echo "HARBOR_EDITION=lite" >> "$GITHUB_ENV"
+          echo "Building $(git rev-parse --short HEAD) as Harbor Lite $app_version (test)"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src/pc-android/harbor-core
+            src/pc-android/src-tauri
+            src/pc-android/installer/src-tauri
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: src/pc-android/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/pc-android/pnpm-lock.yaml
+
+      - name: Install JS deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Fetch libmpv
+        run: pnpm run setup:libmpv
+
+      - name: Stage the VC++ runtime
+        run: pnpm run setup:vcruntime
+
+      - name: Fetch mpv
+        run: pnpm run setup:mpv
+
+      - name: Fetch external binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/binaries
+          cd src-tauri/binaries
+          TARGET=x86_64-pc-windows-msvc
+          curl --retry 6 --retry-delay 4 --retry-all-errors -L "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -o "yt-dlp-${TARGET}.exe"
+          curl --retry 6 --retry-delay 4 --retry-all-errors -L "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip" -o ffmpeg.zip
+          rm -rf ffmpeg-unzip ffmpeg-shared
+          powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath ffmpeg.zip -DestinationPath ffmpeg-unzip -Force"
+          bin="$(dirname "$(find ffmpeg-unzip -type f -path '*/bin/ffmpeg.exe' -print -quit)")"
+          mkdir ffmpeg-shared
+          cp "$bin"/*.dll ffmpeg-shared/
+          mv "$bin/ffmpeg.exe" "ffmpeg-${TARGET}.exe"
+          mv "$bin/ffprobe.exe" "ffprobe-${TARGET}.exe"
+          rm -rf ffmpeg.zip ffmpeg-unzip
+          smoke="$RUNNER_TEMP/ffmpeg-smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          cp ffmpeg-shared/*.dll "$smoke/"
+          cp "ffmpeg-${TARGET}.exe" "$smoke/ffmpeg.exe"
+          cp "ffprobe-${TARGET}.exe" "$smoke/ffprobe.exe"
+          "$smoke/ffmpeg.exe" -hide_banner -version | sed -n 1p
+          "$smoke/ffprobe.exe" -hide_banner -version | sed -n 1p
+
+      - name: Leave out assets Windows never loads
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -v public/mp-wasm/vision_wasm_nosimd_internal.js public/mp-wasm/vision_wasm_nosimd_internal.wasm
+          mkdir -p src-tauri/resources/pokemon-engine
+          echo "Game engine not included in this build." > src-tauri/resources/pokemon-engine/README.txt
+          rm -rf src-tauri/target/moonshine-toolchain
+          cat > src/lib/music/miku-artwork.ts <<'TS'
+          import type { MikuModel } from "./miku-models";
+
+          export type MikuArtworkSet = {
+            portrait: string;
+            idle: string;
+            motion: string;
+            eyes: string;
+            dances: readonly [string, string];
+          };
+          const BLANK = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
+          const SET: MikuArtworkSet = { portrait: BLANK, idle: BLANK, motion: BLANK, eyes: BLANK, dances: [BLANK, BLANK] };
+          export const MIKU_ARTWORK: Record<MikuModel, MikuArtworkSet> = { classic: SET, retro: SET, modern: SET };
+          TS
+          if grep -rl "assets/music/miku-" src --include='*.ts' --include='*.tsx'; then
+            echo "Miku artwork is still imported somewhere else" >&2; exit 1
+          fi
+
+      - name: Stage the extensions runtime
+        continue-on-error: true
+        shell: bash
+        run: node scripts/capstan-stage.mjs
+
+      - name: Build the Shipyard installer
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: 2
+          CARGO_PROFILE_RELEASE_LTO: thin
+          # Harbor Lite: no Music, Games, Live TV, Sports, eBooks, LG TV bridge or Big Picture. Leaving out "tv" also
+          # keeps pc-bridge and its node.exe out of the installer (make-payload.mjs).
+          VITE_HARBOR_DISABLED_FEATURES: music,games,live,sports,ebook,tv,bigpicture
+          # Compile harbor.exe without the native Music (Spotify player, tag reader) and Games
+          # (archive, ROM and launcher tools) code Lite never uses: a smaller exe that loads less.
+          # Takes effect for Harbor tags whose build-shipyard.ps1 reads it; older tags ignore it.
+          HARBOR_NATIVE_FEATURES: plugins
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $channel = '${{ steps.meta.outputs.channel }}'
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-shipyard.ps1 -RebuildApp -Channel $channel
+          if ($LASTEXITCODE -ne 0) { throw 'Shipyard build failed' }
+          New-Item -ItemType Directory -Force -Path release-out, update-out | Out-Null
+          Copy-Item -LiteralPath installer/src-tauri/target/release/Harbor-Setup-Windows.exe -Destination release-out/Harbor-Lite-Setup-Windows.exe
+          $version = '${{ steps.meta.outputs.version }}'
+          Copy-Item -LiteralPath "installer/src-tauri/target/release/harbor-shipyard-v$version-$channel-windows.exe" -Destination update-out/
+          Get-FileHash release-out/Harbor-Lite-Setup-Windows.exe -Algorithm SHA256 | Format-List
+          Get-ChildItem release-out, update-out | Format-Table Name, Length
+
+      - name: Report sizes
+        shell: pwsh
+        run: |
+          $exe = Get-Item src-tauri/target/release/harbor.exe
+          $setup = Get-Item release-out/Harbor-Lite-Setup-Windows.exe
+          $summary = @(
+            '### Harbor Lite test build',
+            ('- harbor.exe: {0:N1} MB' -f ($exe.Length / 1MB)),
+            ('- Harbor-Lite-Setup-Windows.exe: {0:N1} MB' -f ($setup.Length / 1MB))
+          ) -join "`n"
+          $summary | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $summary
+
+      - name: Upload the test installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Harbor-Lite-test-installer
+          path: src/pc-android/release-out/Harbor-Lite-Setup-Windows.exe
+          retention-days: 7
+          compression-level: 0
