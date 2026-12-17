@@ -13,7 +13,7 @@
 #
 # Run it by hand: Actions -> build-harbor-lite -> Run workflow (tag empty = newest).
 #
-# Lite leaves out Music, Games, Live TV, Sports, eBooks and the LG TV bridge.
+# Lite leaves out Music, Games, Live TV, Sports, eBooks, the LG TV bridge and Big Picture mode.
 #
 # Secrets this repository needs (Settings -> Secrets and variables -> Actions), the same
 # values as in BoatHarbor/Releases:
@@ -266,9 +266,9 @@ jobs:
         env:
           CARGO_BUILD_JOBS: 2
           CARGO_PROFILE_RELEASE_LTO: thin
-          # Harbor Lite: no Music, Games, Live TV, Sports, eBooks or LG TV bridge. Leaving out "tv" also
+          # Harbor Lite: no Music, Games, Live TV, Sports, eBooks, LG TV bridge or Big Picture. Leaving out "tv" also
           # keeps pc-bridge and its node.exe out of the installer (make-payload.mjs).
-          VITE_HARBOR_DISABLED_FEATURES: music,games,live,sports,ebook,tv
+          VITE_HARBOR_DISABLED_FEATURES: music,games,live,sports,ebook,tv,bigpicture
         run: |
           $ErrorActionPreference = 'Stop'
           $channel = '${{ steps.meta.outputs.channel }}'
