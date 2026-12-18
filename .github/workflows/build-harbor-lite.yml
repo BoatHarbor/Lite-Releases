@@ -5,7 +5,7 @@
 # kept in Harbor at lite-releases/.github/workflows/build-harbor-lite.yml.
 #
 # Lite and the main app share one codebase (main) and one set of release tags. Every 30
-# minutes this checks BoatHarbor/Harbor for a release tag (v1.2.3, v1.2.3-beta.4) that has no
+# minutes this checks BoatHarbor/Harbor for a release tag (v1.0.4.10, or old v1.2.3-beta.4) that has no
 # Lite release here yet, builds the Lite edition of that same tag, and publishes it under the
 # same tag. The main edition of each tag still goes to BoatHarbor/Releases as before.
 # Installed Lite copies read only this repository and the main app only BoatHarbor/Releases,
@@ -31,7 +31,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Harbor tag to build, e.g. v1.0.4-beta.6 (empty = newest without a Lite release)"
+        description: "Harbor tag to build, e.g. v1.0.4.10 (empty = newest without a Lite release)"
         required: false
         type: string
   repository_dispatch:
@@ -51,6 +51,10 @@ env:
   # The first Harbor release whose source knows about Lite (its own update feed). Older tags
   # would build a Lite that looks for updates in the main feed, so they are never built.
   LITE_SINCE: v1.0.4-beta.6
+  # Releases are numbered v1.0.4.N (published as Latest). These four-part tags are also
+  # published once as a hidden prerelease v<base>-beta.<N> with the same files, so Lite
+  # copies installed before four-part versions existed can update in place one last time.
+  BRIDGE_TAGS: v1.0.4.10
 
 jobs:
   pick:
@@ -94,10 +98,13 @@ jobs:
           const fs = require("fs");
           const [file, since] = process.argv.slice(2);
           const parse = (t) => {
-            const m = /^v(\d+)\.(\d+)\.(\d+)(?:-(beta|stable)(?:\.(\d+))?)?$/i.exec(t);
+            // v1.0.4.10 (current) or v1.0.4-beta.9 (old). The fourth number continues the old
+            // beta count, so 1.0.4.10 sorts after 1.0.4-beta.9; same order as the app's updater.
+            const m = /^v(\d+)\.(\d+)\.(\d+)(?:\.(\d+)|-(beta|stable)(?:\.(\d+))?)?$/i.exec(t);
             if (!m) return null;
-            const stable = !m[4] || m[4].toLowerCase() === "stable";
-            return [+m[1], +m[2], +m[3], stable ? 1 : 0, m[5] === undefined ? 0 : +m[5]];
+            const rev = m[4] !== undefined ? +m[4] : m[6] !== undefined ? +m[6] : 0;
+            const stable = m[4] !== undefined || !m[5] || m[5].toLowerCase() === "stable";
+            return [+m[1], +m[2], +m[3], rev, stable ? 1 : 0];
           };
           const cmp = (a, b) => { for (let i = 0; i < 5; i++) if (a[i] !== b[i]) return a[i] - b[i]; return 0; };
           const floor = parse(since);
@@ -313,9 +320,9 @@ jobs:
           CHANNEL: ${{ steps.meta.outputs.channel }}
         run: |
           set -euo pipefail
-          title="Harbor Lite $TAG"
+          title="Harbor Lite ${TAG#v}"
           flags=()
-          if [ "$CHANNEL" = "beta" ]; then flags+=(--prerelease --latest=false); fi
+          if [ "$CHANNEL" = "beta" ]; then flags+=(--prerelease --latest=false); else flags+=(--latest); fi
           assets=(update-out/harbor-shipyard-v*.exe update-out/harbor-shipyard-v*.exe.sig release-out/Harbor-Lite-Setup-Windows.exe)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
@@ -325,3 +332,29 @@ jobs:
           fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,isPrerelease,assets \
             --jq '"\(.url) prerelease=\(.isPrerelease) assets=\([.assets[].name] | join(", "))"'
+
+      - name: Publish the one-time bridge for older installs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          case " $BRIDGE_TAGS " in *" $TAG "*) ;; *) echo "No bridge for $TAG."; exit 0 ;; esac
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]+)$ ]] || { echo "::error::$TAG is not four-part."; exit 1; }
+          bridge="v${BASH_REMATCH[1]}-beta.${BASH_REMATCH[2]}"
+          assets=(update-out/harbor-shipyard-v*.exe update-out/harbor-shipyard-v*.exe.sig release-out/Harbor-Lite-Setup-Windows.exe)
+          {
+            echo "Same build as Harbor Lite ${TAG#v}, published once so copies installed before ${TAG#v} can update in place."
+            echo
+            cat "$RUNNER_TEMP/notes.md"
+          } > "$RUNNER_TEMP/bridge-notes.md"
+          if gh release view "$bridge" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$bridge" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$bridge" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
+              --title "Harbor Lite ${TAG#v} (update for older installs)" --notes-file "$RUNNER_TEMP/bridge-notes.md" \
+              --prerelease --latest=false
+          fi
+          # Keep the four-part release as Latest.
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest
