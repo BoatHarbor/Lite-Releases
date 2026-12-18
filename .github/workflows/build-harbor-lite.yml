@@ -269,6 +269,10 @@ jobs:
           # Harbor Lite: no Music, Games, Live TV, Sports, eBooks, LG TV bridge or Big Picture. Leaving out "tv" also
           # keeps pc-bridge and its node.exe out of the installer (make-payload.mjs).
           VITE_HARBOR_DISABLED_FEATURES: music,games,live,sports,ebook,tv,bigpicture
+          # Compile harbor.exe without the native Music (Spotify player, tag reader) and Games
+          # (archive, ROM and launcher tools) code Lite never uses: a smaller exe that loads less.
+          # Takes effect for Harbor tags whose build-shipyard.ps1 reads it; older tags ignore it.
+          HARBOR_NATIVE_FEATURES: plugins
         run: |
           $ErrorActionPreference = 'Stop'
           $channel = '${{ steps.meta.outputs.channel }}'
